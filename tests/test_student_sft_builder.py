@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from e1_alignment.provenance import build_provenance
-from scripts.build_student_sft_dataset import (
+from scripts.stage1_build_sft_data import (
     build_record,
     classify,
     norm_sql,

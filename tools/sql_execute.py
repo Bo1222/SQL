@@ -36,7 +36,7 @@ def run_sql(db_path, sql, operation="preview", timeout=10, gold_sql=None, limit=
                    timeout=timeout, limit=limit, gold_sql=gold_sql, score_mode=score_mode,
                    report_stage=report_stage)
     try:
-        process = subprocess.run([sys.executable, "-m", "tools.sql_worker"], input=json.dumps(request),
+        process = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "sql_worker.py")], input=json.dumps(request),
                                  text=True, capture_output=True, cwd=str(ROOT), timeout=timeout + 5)
         if process.returncode:
             result = {"ok": False, "infrastructure_error": True, "raw_error": process.stderr[-500:],

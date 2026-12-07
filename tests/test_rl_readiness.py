@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import pytest
 
-from scripts.check_rl_readiness import check_disjoint, check_parquet, check_sft_gate
+from scripts.stage3_check_readiness import check_disjoint, check_parquet, check_sft_gate
 
 
 def _frame(split, ids, dbs, *, prompt_mode="query", retrieval="E1.1",
@@ -139,7 +139,7 @@ def test_check_sft_gate_rejects_insignificant_paired_p(tmp_path):
 
 
 def test_check_local_dynamic_sampling_require(tmp_path):
-    from scripts.check_rl_readiness import check_local_dynamic_sampling
+    from scripts.stage3_check_readiness import check_local_dynamic_sampling
 
     (tmp_path / "e1_alignment").mkdir()
     (tmp_path / "e1_alignment" / "rl_core.py").write_text("def select_mixed_groups(): pass\n")

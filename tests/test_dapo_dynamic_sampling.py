@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from e1_alignment.rl_core import RLError  # noqa: E402
-from train.dynamic_sampling import (  # noqa: E402
+from train.sampling_dynamic import (  # noqa: E402
     count_infra_groups,
     ds_metrics,
     group_indices_by_uid,

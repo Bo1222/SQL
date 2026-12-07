@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Render the test1534 final-report tables from analyze_paired_eval output.
+
+Input is the JSON written by ``scripts/stage5_analyze_paired.py`` for the final
+arms. Output is a Markdown fragment with:
+
+- the per-arm headline table (EX, valid, no_answer, infra, behavior);
+- one row per unordered arm pair (direction follows the run order) with the
+  exact McNemar p and both bootstrap CIs;
+- the per-DB EX table across all arms.
+
+The fragment is meant to be pasted verbatim into the final report so numbers
+are never re-typed by hand. The script only reads the analysis JSON.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def pct(value, digits=2):
+    return f"{100.0 * value:.{digits}f}%"
+
+
+def delta_pct(value, digits=2):
+    return f"{100.0 * value:+.{digits}f}pt"
+
+
+def p_value(p):
+    if p < 1e-3:
+        return f"{p:.1e}"
+    return f"{p:.3f}"
+
+
+def unordered_pairs(names):
+    return [(a, b) for index, a in enumerate(names) for b in names[index + 1:]]
+
+
+def pair_index(pairs):
+    return {(pair["reference"], pair["candidate"]): pair for pair in pairs}
+
+
+def headline_table(runs):
+    lines = [
+        "| 臂 | n | EX | valid | no_answer | infra | tool calls | resp tokens | latency |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, run in runs.items():
+        lines.append(
+            f"| {name} | {run['n']} | {pct(run['ex'])} | {pct(run['valid'])} "
+            f"| {pct(run['no_answer'])} | {run['infra']} "
+            f"| {run['mean_tool_calls']:.2f} | {run['mean_response_tokens']:.1f} "
+            f"| {run['mean_latency_ms'] / 1000.0:.1f}s |")
+    return "\n".join(lines)
+
+
+def pair_table(runs, pairs):
+    index = pair_index(pairs)
+    lines = [
+        "| 对比 | ΔEX | 翻转 +/− | 都错 | 都对 | McNemar p | ΔEX 95% CI（题目级） | ΔEX 95% CI（DB 聚类） |",
+        "|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for reference, candidate in unordered_pairs(list(runs)):
+        key = (reference, candidate)
+        if key not in index:
+            key = (candidate, reference)
+            if key not in index:
+                raise SystemExit(f"no comparison between {reference} and {candidate}")
+        pair = index[key]
+        pair_reference = pair["reference"]
+        # Both-wrong / both-right do not depend on the direction.
+        both_wrong = pair["transitions"].get("base_bad__arm_bad", 0)
+        both_right = pair["transitions"].get("base_ok__arm_ok", 0)
+        question_ci = pair["delta_question_ci"]
+        db_ci = pair["delta_db_ci"]
+        sign = 1 if pair_reference == reference else -1
+        lines.append(
+            f"| {reference} → {candidate} | {delta_pct(sign * pair['ex_delta'])} "
+            f"| {pair['gained']} / {pair['lost']} | {both_wrong} | {both_right} "
+            f"| {p_value(pair['mcnemar_p'])} "
+            f"| [{pct(question_ci[0])}, {pct(question_ci[1])}] "
+            f"| [{pct(db_ci[0])}, {pct(db_ci[1])}] |")
+    return "\n".join(lines)
+
+
+def per_db_table(runs, pairs):
+    names = list(runs)
+    index = pair_index(pairs)
+    base = names[0]
+    probe = index.get((base, names[1])) or index.get((names[1], base))
+    if probe is None:
+        raise SystemExit("no comparison to derive the per-DB question counts")
+    db_ids = sorted(probe["per_db"])
+    lines = [
+        "| DB | n | " + " | ".join(names) + " | Δ(" + names[-1] + "−" + base + ") |",
+        "|---|---:|" + "---:|" * len(names) + "---:|",
+    ]
+    for db_id in db_ids:
+        counts = None
+        values = {}
+        for name in names:
+            if name == base:
+                pair = index.get((base, names[1])) or index.get((names[1], base))
+                row = pair["per_db"][db_id]
+                counts = row["n"]
+                reference_ex = (row["reference_ex"] if pair["reference"] == base
+                                else row["candidate_ex"])
+                values[name] = reference_ex
+            else:
+                pair = index.get((base, name))
+                if pair is None:
+                    pair = index.get((name, base))
+                if pair is None:
+                    raise SystemExit(f"no comparison between {base} and {name}")
+                row = pair["per_db"][db_id]
+                values[name] = (row["candidate_ex"] if pair["reference"] == base
+                                else row["reference_ex"])
+        delta = values[names[-1]] - values[base]
+        lines.append(
+            f"| {db_id} | {counts} | "
+            + " | ".join(f"{pct(values[name], 1)}" for name in names)
+            + f" | {delta_pct(delta, 1)} |")
+    return "\n".join(lines)
+
+
+def render(report, source=""):
+    runs = report["runs"]
+    pairs = report["pairs"]
+    sha = ""
+    if source:
+        sha = hashlib.sha256(Path(source).read_bytes()).hexdigest()
+    header = f"<!-- generated by scripts/stage5_render_report.py from {source} sha256 {sha} -->"
+    parts = [
+        header,
+        "",
+        "### 3.1 四臂 headline",
+        "",
+        headline_table(runs),
+        "",
+        "### 3.2 逐对比较（exact McNemar + 10,000 次 bootstrap，seed 0）",
+        "",
+        pair_table(runs, pairs),
+        "",
+        "### 3.3 逐 DB（EX）",
+        "",
+        per_db_table(runs, pairs),
+        "",
+    ]
+    return "\n".join(parts)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--analysis", required=True,
+                        help="JSON written by scripts/stage5_analyze_paired.py")
+    parser.add_argument("--out", default="", help="write the fragment here")
+    args = parser.parse_args()
+    report = json.loads(Path(args.analysis).read_text(encoding="utf-8"))
+    text = render(report, args.analysis)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

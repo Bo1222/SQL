@@ -6,6 +6,7 @@ Official BIRD set-only comparison is available as a separate diagnostic;
 the historical reward/evaluation contract is not silently changed.
 """
 import json
+import hashlib
 import re
 import resource
 import sqlite3
@@ -100,6 +101,16 @@ def run(request):
         return failure(exc, "database")
     try:
         operation = request["operation"]
+        if operation == "vote_key":
+            stage("candidate")
+            rows = list(query(con, request["sql"]))
+            # BIRD compares sets of complete rows, ignoring order and duplicates.
+            # Numeric normalization preserves Python's 1 == 1.0 semantics.
+            row_strings = sorted({json.dumps(canonical(row), ensure_ascii=True,
+                                             separators=(",", ":")) for row in rows})
+            payload = json.dumps(row_strings, ensure_ascii=True, separators=(",", ":"))
+            return {"ok": True, "result_key": hashlib.sha256(payload.encode()).hexdigest(),
+                    "empty": not row_strings, "row_count": len(rows)}
         if operation in {"score", "score_diagnostic"}:
             score_mode = request.get("score_mode", "project_strict")
             if score_mode not in SCORE_MODES:

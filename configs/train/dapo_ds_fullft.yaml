@@ -1,13 +1,13 @@
 # R3 DAPO Dynamic Sampling + terminal GRPO (2026-11-13)
 #
-# Executable source of truth: scripts/run_m6_08m_rl.sh with
+# Executable source of truth: scripts/stage3_train_grpo_v1.sh with
 #   TRAINER=dapo_ds ENABLE_FILTER_GROUPS=1
 # This file is a readable record, not a Hydra file.
 
 run:
   name: m6_08m_rl_r3_dapo_ds_20
-  launcher: scripts/run_m6_08m_rl.sh
-  trainer_module: train.main_dapo
+  launcher: scripts/stage3_train_grpo_v1.sh
+  trainer_module: train.entry_dapo
   output: outputs/m6_08m/rl_r3_dapo_ds_20
 
 model:

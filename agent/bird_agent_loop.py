@@ -108,6 +108,10 @@ class BirdSQLAgentLoop(AgentLoopBase):
     async def run(self, sampling_params, **kwargs):
         messages = list(kwargs["raw_prompt"])
         extra = kwargs.get("extra_info") or {}
+        # veRL assigns one uid per prompt before repeating it n times.  Dynamic
+        # sampling can generate the same prompt in several batches of one
+        # update, so (step, question_id) alone cannot identify a GRPO group.
+        uid = kwargs.get("uid")
         data_retrieval = extra.get("retrieval_version")
         if data_retrieval and data_retrieval != self.retrieval_version:
             raise ValueError(
@@ -254,6 +258,7 @@ class BirdSQLAgentLoop(AgentLoopBase):
 
         traj_info = kwargs.get("_trajectory_info") or {}
         self._record({"db_id": db_id, "question_id": extra.get("question_id"),
+                      "uid": uid,
                       "step": traj_info.get("step"), "sample_index": traj_info.get("sample_index"),
                       "rollout_n": traj_info.get("rollout_n"),
                       "final_sql": final_sql, "first_sql": first_sql,

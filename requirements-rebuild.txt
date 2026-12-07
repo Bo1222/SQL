@@ -1,2 +1,5 @@
 # M6-08j parser contract; no permissive fallback.
 sqlglot==30.30.0
+
+# OPD teacher HTTP transport.
+httpx[http2]>=0.27,<1

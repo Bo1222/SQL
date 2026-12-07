@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import torch
 
-from e1_alignment.student_sft_full import (
+from e1_alignment.train_full import (
     clean_full_state_dict,
     estimate_checkpoint_gb,
     force_bf16_config,
@@ -30,21 +30,29 @@ def args(**overrides):
 
 
 def test_checkpoint_estimate_without_optimizer():
-    # 4 bytes fp32 + 2 bytes bf16 = 6 bytes/param/epoch; 3 epochs.
+    # Only the newest fp32 state is kept (4 bytes/param) while every epoch
+    # keeps a bf16 HF export (2 bytes/param): 4 + 2 * 3 epochs.
     gb, params = estimate_checkpoint_gb(Tiny(), args())
     assert params == PARAMS
-    assert abs(gb - PARAMS * 6 * 3 / 1e9) < 1e-6
+    assert abs(gb - PARAMS * 10 / 1e9) < 1e-6
 
 
 def test_checkpoint_estimate_with_optimizer_and_smoke():
     gb, _ = estimate_checkpoint_gb(
         Tiny(), args(save_optimizer_every_epoch=True))
-    # + 2 * fp32 moments per epoch: 4 + 2 + 8 bytes/param/epoch.
-    assert abs(gb - PARAMS * 14 * 3 / 1e9) < 1e-6
+    # Newest state carries the 2 * fp32 AdamW moments once: 4 + 8 + 2 * 3.
+    assert abs(gb - PARAMS * 18 / 1e9) < 1e-6
     smoke_gb, _ = estimate_checkpoint_gb(
         Tiny(), args(smoke_steps=10, save_optimizer_every_epoch=True))
     # Smoke writes only one epoch and no optimizer.
     assert abs(smoke_gb - PARAMS * 6 / 1e9) < 1e-6
+
+
+def test_checkpoint_estimate_counts_remaining_epochs_after_resume():
+    # ``epochs`` overrides the number of HF exports still to come; the fp32
+    # state is counted once regardless.
+    gb, _ = estimate_checkpoint_gb(Tiny(), args(), epochs=1)
+    assert abs(gb - PARAMS * 6 / 1e9) < 1e-6
 
 
 def test_checkpoint_estimate_scales_with_fsdp_world():

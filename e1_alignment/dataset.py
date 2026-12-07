@@ -1,180 +1,212 @@
-"""Trajectory scoring, loss masks and dataset records shared by E1-02/03/04/05."""
+"""Mask-correct SFT data loading for M6-08m student-only trajectories.
+
+The old trainer rebuilt ``loss_mask`` from ``segment.kind == "action"``, which
+supervised failed actions as well.  This module always consumes the stored
+token-level ``loss_mask`` when present and only falls back to
+``segment["supervise"]`` for legacy records.  It never treats every action as
+supervised.
+"""
+from __future__ import annotations
+
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterable, Iterator
 
-from e1_alignment.common import normalize_sql, score_sql_cached
-
-
-def collect_scoring_items(record):
-    items = []
-    if record.get("final_sql"):
-        items.append((record["db_path"], record["final_sql"], record["gold_sql"]))
-    for segment in record["segments"]:
-        if segment.get("kind") == "action" and segment.get("action") == "sql_execute":
-            items.append((record["db_path"], segment.get("arguments"), record["gold_sql"]))
-    return items
-
-
-def attach_scores(record, scores):
-    """Attach offline EX to the final answer and every sql_execute action."""
-    def lookup(sql):
-        key = (str(record["db_path"]), normalize_sql(sql), normalize_sql(record["gold_sql"]))
-        return scores.get(key, {"correct": False, "ok": False, "error": "unscored",
-                                "infrastructure_error": True})
-
-    final = lookup(record.get("final_sql")) if record.get("final_sql") else {
-        "correct": False, "ok": False, "error": "missing_answer", "infrastructure_error": False}
-    record["final_correct"] = bool(final.get("correct"))
-    record["final_valid"] = bool(final.get("ok"))
-    record["final_error_type"] = final.get("error_type")
-    record["final_infrastructure_error"] = bool(final.get("infrastructure_error"))
-    for segment in record["segments"]:
-        if segment.get("kind") == "action" and segment.get("action") == "sql_execute":
-            scored = lookup(segment.get("arguments"))
-            segment["offline_ex"] = bool(scored.get("correct"))
-            segment["offline_ok"] = bool(scored.get("ok"))
-            segment["offline_error_type"] = scored.get("error_type")
-    return record
+from e1_alignment.provenance import (
+    GOLD_CONSTRUCTED,
+    TEACHER_OPD,
+    TEACHER_VERIFIED,
+    ProvenanceError,
+    ensure_pilot_trainable,
+    ensure_teacher_opd_trainable,
+    ensure_teacher_pilot_trainable,
+    ensure_trainable,
+    read_jsonl,
+)
 
 
-def schema_lookup_useful(record, segment):
-    """A lookup action is supervised only when the real backend returned context."""
-    index = segment.get("tool_event_index")
-    if index is None or index >= len(record.get("tool_events", [])):
-        return False
-    result = record["tool_events"][index].get("result") or {}
-    return result.get("status") == "ok" and bool(result.get("observation"))
+class SFTDataError(ValueError):
+    """Raised when a record violates the SFT data contract."""
 
 
-def apply_loss_mask(record, prefix_action_segments=0):
-    """Per-assistant-segment loss mask; observations and failed prefixes stay 0."""
-    input_ids, loss_mask = [], []
-    action_seen = 0
-    for segment in record["segments"]:
-        ids = list(segment.get("ids") or [])
-        if segment.get("kind") != "action":
-            mask = [0] * len(ids)
-        else:
-            in_prefix = action_seen < prefix_action_segments
-            action_seen += 1
-            if in_prefix or segment.get("invalid"):
-                supervised = False
-            elif segment.get("action") == "answer":
-                supervised = bool(record.get("final_correct"))
-            elif segment.get("action") == "schema_lookup":
-                supervised = schema_lookup_useful(record, segment)
-            elif segment.get("action") == "sql_execute":
-                supervised = bool(segment.get("offline_ex"))
-            else:
-                supervised = False
-            mask = [1 if supervised else 0] * len(ids)
-        segment["loss_mask"] = mask
-        input_ids += ids
-        loss_mask += mask
-    record["input_ids"] = input_ids
-    record["loss_mask"] = loss_mask
-    record["supervised_tokens"] = sum(loss_mask)
-    record["supervised_actions"] = sum(
-        1 for segment in record["segments"]
-        if segment.get("kind") == "action" and any(segment.get("loss_mask", [])))
-    return record
+def _trajectory(record: dict) -> dict:
+    trajectory = record.get("trajectory")
+    if not isinstance(trajectory, dict):
+        raise SFTDataError("missing trajectory object")
+    return trajectory
 
 
-def messages(record):
-    rows = []
-    for segment in record["segments"]:
+def extract_ids_and_mask(record: dict) -> tuple[list[int], list[int], str]:
+    """Return ``(input_ids, loss_mask, mask_source)``.
+
+    Priority:
+    1. stored token-level ``trajectory.loss_mask`` (new format);
+    2. ``segment.supervise`` for legacy records (never ``kind == action``).
+    """
+    trajectory = _trajectory(record)
+    ids = list(trajectory.get("input_ids") or [])
+    mask = trajectory.get("loss_mask")
+    if ids and mask is not None:
+        mask = list(mask)
+        return ids, mask, "trajectory.loss_mask"
+
+    segments = trajectory.get("segments") or []
+    if not segments:
+        raise SFTDataError("neither trajectory.loss_mask nor segments present")
+    built_ids: list[int] = []
+    built_mask: list[int] = []
+    for segment in segments:
+        segment_ids = list(segment.get("ids") or [])
         kind = segment.get("kind")
-        role = "user" if kind == "prompt" else ("assistant" if kind == "action" else "tool")
-        rows.append({"role": role, "content": segment.get("text", "")})
-    return rows
+        supervise = segment.get("supervise")
+        if supervise is None and kind == "action":
+            # New rebuilt records carry segment-level action/supervise only in
+            # the top-level mask; without either, refuse to guess.
+            raise SFTDataError("action segment has no supervise flag")
+        value = 1 if (kind == "action" and supervise is True) else 0
+        built_ids.extend(segment_ids)
+        built_mask.extend([value] * len(segment_ids))
+    return built_ids, built_mask, "segment.supervise"
 
 
-def tool_calls(record):
-    return [{"action": event.get("action"), "arguments": event.get("arguments"),
-             "result": event.get("result")} for event in record.get("tool_events", [])]
+def validate_example(record: dict, *, max_context: int, require_trainable: bool = False,
+                     allow_pilot_gold: bool = False,
+                     allow_teacher_pilot: bool = False,
+                     allow_teacher_opd: bool = False) -> dict:
+    """Validate one record and return the normalised training row."""
+    if require_trainable:
+        provenance = record.get("provenance")
+        source = (provenance or {}).get("source") if isinstance(provenance, dict) else None
+        if allow_teacher_pilot and source == TEACHER_VERIFIED:
+            ensure_teacher_pilot_trainable(record)
+        elif allow_teacher_opd and source == TEACHER_OPD:
+            ensure_teacher_opd_trainable(record)
+        elif allow_pilot_gold and source == GOLD_CONSTRUCTED:
+            ensure_pilot_trainable(record)
+        else:
+            ensure_trainable(record)
+    ids, mask, mask_source = extract_ids_and_mask(record)
+    if not ids:
+        raise SFTDataError("empty input_ids")
+    if len(ids) != len(mask):
+        raise SFTDataError(f"input_ids/mask length mismatch: {len(ids)} vs {len(mask)}")
+    if any(value not in (0, 1) for value in mask):
+        raise SFTDataError("loss_mask must contain only 0/1")
+    if mask[0] != 0:
+        raise SFTDataError("prompt token must not be supervised")
+    if not any(mask):
+        raise SFTDataError("no supervised tokens")
+    if len(ids) > max_context:
+        raise SFTDataError(f"over context budget: {len(ids)} > {max_context}")
+
+    trajectory = _trajectory(record)
+    segments = trajectory.get("segments") or []
+    if segments:
+        segment_tokens = sum(len(segment.get("ids") or []) for segment in segments)
+        if segment_tokens != len(ids):
+            raise SFTDataError(
+                f"segment/input_ids length mismatch: segments={segment_tokens} ids={len(ids)}")
+        expected = []
+        for segment in segments:
+            length = len(segment.get("ids") or [])
+            kind = segment.get("kind")
+            supervise = segment.get("supervise")
+            if kind == "action" and supervise is None:
+                expected.extend([None] * length)  # unknown, skip exact check
+            else:
+                expected.extend([1 if (kind == "action" and supervise is True) else 0] * length)
+        if len(expected) == len(mask):
+            for index, value in enumerate(expected):
+                if value is not None and value != mask[index]:
+                    raise SFTDataError(
+                        f"mask disagrees with segment supervision at token {index}: "
+                        f"stored={mask[index]} expected={value}"
+                    )
+
+    record_id = record.get("id") or record.get("trajectory_id") or record.get("question_id")
+    provenance = record.get("provenance")
+    return {
+        "id": record_id,
+        "input_ids": ids,
+        "loss_mask": mask,
+        "mask_source": mask_source,
+        "supervised_tokens": sum(mask),
+        "provenance_source": (provenance or {}).get("source"),
+        "final_ex": record.get("final_ex"),
+        "final_sql": record.get("final_sql"),
+    }
 
 
-def observations(record):
-    return [segment.get("text", "") for segment in record["segments"] if segment.get("kind") == "observation"]
+def load_examples(path, *, max_context: int = 6144, require_trainable: bool = False,
+                  allow_pilot_gold: bool = False,
+                  allow_teacher_pilot: bool = False,
+                  allow_teacher_opd: bool = False) -> tuple[list[dict], list[dict]]:
+    rows, excluded = [], []
+    for index, record in enumerate(read_jsonl(path)):
+        try:
+            rows.append(validate_example(record, max_context=max_context,
+                                         require_trainable=require_trainable,
+                                         allow_pilot_gold=allow_pilot_gold,
+                                         allow_teacher_pilot=allow_teacher_pilot,
+                                         allow_teacher_opd=allow_teacher_opd))
+        except (SFTDataError, ProvenanceError) as exc:
+            record_id = record.get("id") or record.get("trajectory_id") or record.get("question_id")
+            excluded.append({"index": index, "id": record_id, "reason": str(exc)})
+    return rows, excluded
 
 
-def classify_success(record):
-    """Name the positive trajectory shape (only valid when final_correct)."""
-    if not record.get("final_correct"):
-        return "failure"
-    error_seen = any(
-        segment.get("action") == "sql_execute" and segment.get("offline_error_type") not in (None, "none")
-        for segment in record["segments"])
-    wrong_executable = any(
-        segment.get("action") == "sql_execute" and segment.get("offline_ok") and not segment.get("offline_ex")
-        for segment in record["segments"])
-    lookups = record.get("schema_lookups", 0)
-    if error_seen:
-        return "autonomous_repair"
-    if wrong_executable:
-        return "self_correction"
-    if lookups:
-        return "lookup_success"
-    return "direct_sql_success"
+@dataclass
+class StudentDataset:
+    rows: list[dict]
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        import torch
+
+        row = self.rows[index]
+        ids = torch.tensor(row["input_ids"], dtype=torch.long)
+        mask = torch.tensor(row["loss_mask"], dtype=torch.bool)
+        labels = torch.where(mask, ids, torch.full_like(ids, -100))
+        return {"input_ids": ids, "labels": labels, "id": row["id"]}
 
 
-def finalize_record(record, fingerprint_sha256, trajectory_source, policy_checkpoint,
-                    gold_used_for_construction=False, autonomous_repair=None, extra=None):
-    record.update({
-        "question_id": record.get("id"),
-        "trajectory_source": trajectory_source,
-        "policy_checkpoint": policy_checkpoint,
-        "runtime_version": "E1",
-        "runtime_fingerprint_sha256": fingerprint_sha256,
-        "gold_used_for_construction": bool(gold_used_for_construction),
-        "autonomous_repair": (classify_success(record) == "autonomous_repair"
-                              if autonomous_repair is None else bool(autonomous_repair)),
-        "success_type": classify_success(record),
-        "messages": messages(record),
-        "observations": observations(record),
-        "tool_calls": tool_calls(record),
-        "input_tokens": sum(len(segment.get("ids") or []) for segment in record["segments"]),
-    })
-    record.setdefault("excluded_reason", None)
-    if extra:
-        record.update(extra)
-    return record
+def collate(batch):
+    assert len(batch) == 1, "micro batch size is fixed at 1 for the NPU budget"
+    item = batch[0]
+    return {"input_ids": item["input_ids"][None, :],
+            "attention_mask": __import__("torch").ones_like(item["input_ids"])[None, :],
+            "labels": item["labels"][None, :], "id": item["id"]}
 
 
-def is_positive(record):
-    """A complete positive trajectory for SFT (A/B); C is validated separately."""
-    return (record.get("final_correct") is True
-            and record.get("finish_reason") == "answer_submitted"
-            and not record.get("infrastructure_error")
-            and not record.get("final_infrastructure_error")
-            and record.get("invalid_actions", 0) == 0)
+def masked_loss(model, batch):
+    import torch
+
+    device = next(model.parameters()).device
+    output = model(input_ids=batch["input_ids"].to(device),
+                   attention_mask=batch["attention_mask"].to(device),
+                   labels=batch["labels"].to(device), use_cache=False)
+    return output.loss
 
 
-def exclusion_reason(record):
-    if record.get("infrastructure_error") or record.get("final_infrastructure_error"):
-        return "infrastructure_error"
-    if record.get("invalid_actions", 0):
-        return "invalid_action"
-    if record.get("finish_reason") != "answer_submitted":
-        return f"finish_{record.get('finish_reason')}"
-    if not record.get("final_correct"):
-        return "final_ex_zero"
-    return None
+def summary(rows: list[dict], excluded: list[dict]) -> dict:
+    from collections import Counter
+
+    sources = Counter(row.get("provenance_source") for row in rows)
+    return {
+        "total_loaded": len(rows),
+        "excluded": len(excluded),
+        "supervised_tokens": sum(row["supervised_tokens"] for row in rows),
+        "provenance_counts": dict(sources),
+        "mask_sources": dict(Counter(row["mask_source"] for row in rows)),
+        "excluded_reasons": dict(Counter(item["reason"].split(":")[0] for item in excluded)),
+    }
 
 
-def score_records(records, workers=8):
-    items = []
-    for record in records:
-        items += collect_scoring_items(record)
-    scores = score_sql_cached(items, workers=workers)
-    for record in records:
-        attach_scores(record, scores)
-    return records
-
-
-def dedupe_key(record):
-    actions = [(segment.get("action"), normalize_sql(segment.get("arguments") or ""))
-               for segment in record["segments"] if segment.get("kind") == "action"]
-    return json.dumps({"source": record.get("trajectory_source"), "question_id": record.get("id"),
-                       "actions": actions, "final_sql": normalize_sql(record.get("final_sql") or "")},
-                      ensure_ascii=False, sort_keys=True)
+def write_jsonl(path, rows: Iterable[dict]) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with Path(path).open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")

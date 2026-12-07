@@ -6,8 +6,8 @@ from omegaconf import OmegaConf
 import torch
 from verl import DataProto
 
-import train.dapo_ray_trainer as module
-from train.main_grpo import RewardAwareGRPOTrainer
+import train.trainer_grpo as module
+from train.entry_grpo import RewardAwareGRPOTrainer
 
 
 def test_generation_passes_trace_identity_and_preserves_reward_metadata():

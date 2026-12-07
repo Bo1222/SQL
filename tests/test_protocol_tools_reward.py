@@ -73,6 +73,23 @@ def test_sql_worker_is_read_only(db):
     assert not result["ok"]
 
 
+def test_sql_worker_uses_isolated_python(db, monkeypatch):
+    from tools import sql_execute
+
+    real_run = sql_execute.subprocess.run
+    commands = []
+
+    def checked_run(args, **kwargs):
+        commands.append(args)
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(sql_execute.subprocess, "run", checked_run)
+    result = run_sql(db, "SELECT id FROM students", operation="score",
+                     gold_sql="SELECT id FROM students", score_mode="bird_set", report_stage=True)
+    assert result["correct"] and result["reward_available"]
+    assert commands == [[sys.executable, "-I", str(ROOT / "tools" / "sql_worker.py")]]
+
+
 def test_reward_matches_bird_semantics(db):
     gold = "SELECT dept_name FROM departments WHERE id = 10"
     assert compute_score("bird_sql", "<answer>" + gold + "</answer>", gold,

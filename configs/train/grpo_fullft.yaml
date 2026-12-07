@@ -1,13 +1,13 @@
 # R1 terminal GRPO full-FT configuration snapshot (2026-11-13)
 #
-# Executable source of truth: scripts/run_m6_08m_rl.sh.
+# Executable source of truth: scripts/stage3_train_grpo_v1.sh.
 # This file is a readable record, not a Hydra file consumed directly.
 
 run:
   name: m6_08m_rl_r1_grpo_20
-  launcher: scripts/run_m6_08m_rl.sh
+  launcher: scripts/stage3_train_grpo_v1.sh
   output: outputs/m6_08m/rl_r1_grpo_20
-  readiness: scripts/check_rl_readiness.py
+  readiness: scripts/stage3_check_readiness.py
 
 model:
   path: outputs/m6_08m/student_sft_full_lowlr_5e6/epoch_2/hf_model

@@ -28,20 +28,34 @@ SELF_REPAIR_SUCCESS = "self_repair_success"
 RAW_FAILURE = "raw_failure"
 SELF_REPAIR_FAILURE = "self_repair_failure"
 GOLD_CONSTRUCTED = "gold_constructed"
+TEACHER_VERIFIED = "teacher_verified"
+TEACHER_OPD = "teacher_opd"
 LEGACY_MODEL_REPLAY = "legacy_model_replay"
 UNMARKED = "unmarked"
 
 TRAINABLE_SOURCES = frozenset({RAW_SUCCESS, SELF_REPAIR_SUCCESS})
 SUCCESS_SOURCES = frozenset({RAW_SUCCESS, SELF_REPAIR_SUCCESS})
 AUDIT_ONLY_SOURCES = frozenset(
-    {RAW_FAILURE, SELF_REPAIR_FAILURE, GOLD_CONSTRUCTED, LEGACY_MODEL_REPLAY, UNMARKED}
+    {RAW_FAILURE, SELF_REPAIR_FAILURE, GOLD_CONSTRUCTED, TEACHER_VERIFIED,
+     TEACHER_OPD, LEGACY_MODEL_REPLAY, UNMARKED}
 )
 ALL_SOURCES = TRAINABLE_SOURCES | AUDIT_ONLY_SOURCES
 
 GENERATION_MODES = frozenset(
-    {"n1_greedy", "n1_sample", "n4_sample", "n8_sample", "prefix_repair", "legacy_replay"}
+    {"n1_greedy", "n1_sample", "n4_sample", "n8_sample", "prefix_repair", "legacy_replay",
+     "synthetic_schema_linking", "teacher_trace", "teacher_opd"}
 )
 FINAL_EX_SOURCES = frozenset({"gold_scoring", "inherited_legacy", "unscored", "score_error"})
+
+# Gold-constructed traces are audit-only by default.  A schema-linking SFT
+# pilot may use them only through the separate, explicit gate below; the
+# record keeps ``trainable=False`` so no general manifest can absorb it.
+PILOT_SYNTHETIC_GENERATION_MODE = "synthetic_schema_linking"
+
+# Verified third-party teacher traces are audit-only by default.  A teacher SFT
+# pilot may use them only through the separate, explicit pilot gate below; the
+# record keeps ``trainable=False`` so no general manifest can absorb it.
+TEACHER_PILOT_GENERATION_MODE = "teacher_trace"
 
 
 class ProvenanceError(ValueError):
@@ -111,6 +125,11 @@ def build_provenance(
     repair_round: int = 0,
     gold_used_for_construction: bool = False,
     tool_replay: bool = False,
+    pilot_authorized: bool = False,
+    pilot_name: str | None = None,
+    origin_source: str | None = None,
+    teacher_model: str | None = None,
+    teacher_trace_id: str | None = None,
     created_at: str | None = None,
 ) -> dict:
     """Build and validate one provenance object."""
@@ -134,6 +153,11 @@ def build_provenance(
         "repair_round": int(repair_round),
         "gold_used_for_construction": bool(gold_used_for_construction),
         "tool_replay": bool(tool_replay),
+        "pilot_authorized": bool(pilot_authorized),
+        "pilot_name": pilot_name,
+        "origin_source": origin_source,
+        "teacher_model": teacher_model,
+        "teacher_trace_id": teacher_trace_id,
         "created_at": created_at or _dt.datetime.now(_dt.timezone.utc).isoformat(),
     }
     validate_provenance(provenance)
@@ -246,6 +270,157 @@ def ensure_trainable(record: dict) -> None:
         raise ProvenanceError("trainable record must have final_ex=True")
     if record.get("final_sql") in (None, ""):
         raise ProvenanceError("trainable record must have final_sql")
+
+
+def ensure_pilot_trainable(record: dict) -> None:
+    """Admit one Gold-constructed synthetic trace to the pilot-only gate.
+
+    This does **not** make the trace generally trainable.  ``trainable`` stays
+    false; the record is usable only by a trainer invoked with the explicit
+    pilot flag, and only when it carries the pilot authorization fields and a
+    Gold self-score.
+    """
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        raise ProvenanceError("missing provenance")
+    validate_provenance(provenance)
+    if provenance.get("source") != GOLD_CONSTRUCTED:
+        raise ProvenanceError("pilot gate only accepts gold_constructed")
+    if provenance.get("generation_mode") != PILOT_SYNTHETIC_GENERATION_MODE:
+        raise ProvenanceError("pilot record has the wrong generation_mode")
+    if provenance.get("trainable") is not False:
+        raise ProvenanceError("pilot record must keep trainable=False")
+    if provenance.get("pilot_authorized") is not True:
+        raise ProvenanceError("pilot record is not pilot_authorized")
+    if not provenance.get("pilot_name"):
+        raise ProvenanceError("pilot record is missing pilot_name")
+    if provenance.get("gold_used_for_construction") is not True:
+        raise ProvenanceError("pilot record must declare gold_used_for_construction")
+    if record.get("final_ex") is not True or provenance.get("final_ex") is not True:
+        raise ProvenanceError("pilot record must have final_ex=True")
+    if record.get("final_sql") in (None, ""):
+        raise ProvenanceError("pilot record must have final_sql")
+    if record.get("synthetic") is not True or record.get("training_only") is not True:
+        raise ProvenanceError("pilot record must be synthetic and training_only")
+    if record.get("label_status") != "label_clean":
+        raise ProvenanceError("pilot record must come from a label_clean question")
+
+
+def ensure_teacher_pilot_trainable(record: dict) -> None:
+    """Admit one verified teacher trace to the teacher-pilot-only gate.
+
+    This does **not** make third-party teacher output generally trainable.
+    ``trainable`` stays false and the record is usable only by a trainer
+    invoked with the explicit teacher-pilot flag.  The record must carry the
+    2d verification outcome (protocol clean, ``bird_set`` correct,
+    contamination clean) and the pilot authorization fields.
+    """
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        raise ProvenanceError("missing provenance")
+    validate_provenance(provenance)
+    if provenance.get("source") != TEACHER_VERIFIED:
+        raise ProvenanceError("teacher pilot gate only accepts teacher_verified")
+    if provenance.get("generation_mode") != TEACHER_PILOT_GENERATION_MODE:
+        raise ProvenanceError("teacher pilot record has the wrong generation_mode")
+    if provenance.get("trainable") is not False:
+        raise ProvenanceError("teacher pilot record must keep trainable=False")
+    if provenance.get("pilot_authorized") is not True:
+        raise ProvenanceError("teacher pilot record is not pilot_authorized")
+    if not provenance.get("pilot_name"):
+        raise ProvenanceError("teacher pilot record is missing pilot_name")
+    if provenance.get("final_ex") is not True or record.get("final_ex") is not True:
+        raise ProvenanceError("teacher pilot record must have final_ex=True")
+    if record.get("verified") is not True:
+        raise ProvenanceError("teacher pilot record must carry verified=True")
+    if record.get("training_eligible") is not False:
+        raise ProvenanceError("teacher pilot record must keep training_eligible=False")
+    if record.get("training_only") is not True:
+        raise ProvenanceError("teacher pilot record must be training_only")
+    if record.get("pilot_eligible") is not True:
+        raise ProvenanceError("teacher pilot record must be pilot_eligible")
+    if record.get("audit_status") != "train_eligible":
+        raise ProvenanceError("teacher pilot record must pass the 2d audit")
+    label_status = record.get("label_status")
+    label_disposition = record.get("label_disposition")
+    if label_disposition not in ("train_eligible", "train_eligible_by_rule"):
+        raise ProvenanceError(
+            "teacher pilot record must come from a D2 train-eligible question")
+    if label_status == "label_clean":
+        pass
+    elif label_status == "ambiguous":
+        if label_disposition != "train_eligible_by_rule":
+            raise ProvenanceError(
+                "an ambiguous teacher record requires the rule downgrade")
+        if not record.get("label_rule"):
+            raise ProvenanceError("rule-downgraded teacher record must carry label_rule")
+        if record.get("label_evidence_conflicts"):
+            raise ProvenanceError(
+                "rule-downgraded teacher record must have no Evidence conflict")
+    else:
+        raise ProvenanceError(
+            f"unknown teacher label_status: {label_status!r}")
+    if record.get("original_label_modified") is not False:
+        raise ProvenanceError("teacher pilot record must not modify the original label")
+    if record.get("contamination_clear") is not True:
+        raise ProvenanceError("teacher pilot record must pass the contamination check")
+    if record.get("runtime_contract") != "A-e1.2-typed-v1":
+        raise ProvenanceError("teacher pilot record has the wrong runtime contract")
+    if not record.get("teacher_model"):
+        raise ProvenanceError("teacher pilot record is missing teacher_model")
+    if not provenance.get("teacher_model"):
+        raise ProvenanceError("teacher pilot provenance is missing teacher_model")
+    if not provenance.get("teacher_trace_id"):
+        raise ProvenanceError("teacher pilot provenance is missing teacher_trace_id")
+
+
+def ensure_teacher_opd_trainable(record: dict) -> None:
+    """Admit one audited teacher-OPD distillation row to the OPD-only gate.
+
+    OPD rows are masked-CE rows over ``(student context, teacher action)``;
+    they are not full trajectories.  The row must be explicitly enabled by the
+    data audit (``training_eligible=True`` + ``audit_status``) and keep
+    ``provenance.trainable=False`` so no general SFT manifest can absorb it.
+    The trainer must be invoked with the explicit ``--allow-teacher-opd`` flag.
+    """
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        raise ProvenanceError("missing provenance")
+    if provenance.get("source") != TEACHER_OPD:
+        raise ProvenanceError("teacher OPD gate only accepts teacher_opd")
+    if provenance.get("generation_mode") != "teacher_opd":
+        raise ProvenanceError("teacher OPD record has the wrong generation_mode")
+    if provenance.get("trainable") is not False:
+        raise ProvenanceError("teacher OPD record must keep trainable=False")
+    if record.get("training_eligible") is not True:
+        raise ProvenanceError(
+            "teacher OPD record must be audited training_eligible=True")
+    if record.get("training_only") is not True:
+        raise ProvenanceError("teacher OPD record must be training_only")
+    if record.get("supervision_policy") != "teacher_opd":
+        raise ProvenanceError(
+            "teacher OPD record must have supervision_policy=teacher_opd")
+    if record.get("audit_status") != "train_eligible":
+        raise ProvenanceError("teacher OPD record must pass the data audit")
+    if not record.get("teacher_final_sql"):
+        raise ProvenanceError("teacher OPD record must carry teacher_final_sql")
+    trajectory = record.get("trajectory") or {}
+    ids = trajectory.get("input_ids") or []
+    mask = trajectory.get("loss_mask") or []
+    if not ids:
+        raise ProvenanceError("teacher OPD record has empty input_ids")
+    if len(ids) != len(mask):
+        raise ProvenanceError("teacher OPD input_ids/loss_mask length mismatch")
+    if any(value not in (0, 1) for value in mask):
+        raise ProvenanceError("teacher OPD loss_mask must contain only 0/1")
+    if mask[0] != 0:
+        raise ProvenanceError("teacher OPD context must be unsupervised")
+    if not any(mask):
+        raise ProvenanceError("teacher OPD record has no supervised tokens")
+    if int(record.get("token_count") or -1) != len(ids):
+        raise ProvenanceError("teacher OPD token_count mismatch")
+    if int(record.get("supervised_tokens") or -1) != sum(mask):
+        raise ProvenanceError("teacher OPD supervised_tokens mismatch")
 
 
 # ---------------------------------------------------------------------------

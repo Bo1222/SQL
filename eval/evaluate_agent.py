@@ -6,6 +6,7 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import random
 import sys
 import time
@@ -35,6 +36,10 @@ def stratified_sample(rows, limit, seed=0):
     for row in rows:
         by_db.setdefault(row["db_id"], []).append(row)
     rng = random.Random(seed)
+    # Shuffle within each DB before round-robin.  Without this the "sample"
+    # is just the first N rows of each DB in file order and `seed` is inert.
+    for db in sorted(by_db):
+        rng.shuffle(by_db[db])
     picked, index = [], 0
     while len(picked) < limit:
         progressed = False
@@ -57,6 +62,57 @@ def shard_rows(rows, shard_index, num_shards):
         return list(rows)
     return [row for index, row in enumerate(rows)
             if index % num_shards == shard_index]
+
+
+def resume_identity(args):
+    """Bind a journal to the input, model files, settings, and evaluation code."""
+    model = Path(args.model).resolve()
+    if not model.is_dir():
+        raise ValueError("resumable evaluation requires a local model directory")
+    weights = sorted(model.glob("*.safetensors"))
+    if not weights:
+        raise ValueError("resumable evaluation requires safetensors weights")
+    settings = ("limit", "seed", "shard_index", "num_shards", "backend", "retrieval_version",
+                "engine", "adapter", "catalog_dir", "max_rounds", "max_tools", "max_schema_lookups",
+                "max_sql_executes", "max_observation_tokens", "observation_budget", "observation_mode",
+                "prompt_mode", "max_context", "max_model_len", "gpu_memory_utilization", "chat_template",
+                "stop_after_action", "force_first_schema_lookup", "enable_value_lookup", "timeout",
+                "score_mode", "runtime_contract")
+    code = sorted(p for d in ("agent", "eval", "reward", "tools", "retrieval")
+                  for p in (ROOT / d).rglob("*.py") if p.is_file())
+    small = ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+             "vocab.json", "merges.txt", "added_tokens.json", "generation_config.json")
+    return {"version": 1, "data": str(Path(args.data).resolve()),
+            "data_sha256": hashlib.sha256(Path(args.data).read_bytes()).hexdigest(),
+            "model": str(model),
+            "model_files": {name: hashlib.sha256((model / name).read_bytes()).hexdigest()
+                            for name in small if (model / name).is_file()},
+            "weights": [{"name": p.name, "size": p.stat().st_size,
+                         "mtime_ns": p.stat().st_mtime_ns} for p in weights],
+            "settings": {name: getattr(args, name) for name in settings},
+            "code_sha256": {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in code}}
+
+
+def load_resume_records(path, rows):
+    """Read a complete ordered prefix; reject torn or incompatible records."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    raw = path.read_bytes()
+    if raw and not raw.endswith(b"\n"):
+        raise ValueError(f"torn journal tail; preserve and repair before resuming: {path}")
+    records = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    if len(records) > len(rows):
+        raise ValueError("journal longer than expected shard")
+    required = {"correct", "valid", "usage", "finish_reason", "sql_executes", "prompt_sha256",
+                "infrastructure_error", "segments", "tool_events"}
+    for record, row in zip(records, rows):
+        if not required <= record.keys() or any(record.get(key) != row.get(key)
+                for key in ("id", "db_id", "db_path", "question", "gold_sql")):
+            raise ValueError(f"journal record differs from input: {record.get('id')}")
+        if record.get("infrastructure_error"):
+            raise ValueError(f"journal contains infrastructure error: {record['id']}")
+    return records
 
 
 class VLLMEngine:
@@ -187,7 +243,7 @@ def build_eval_prompt(row, metadata, args, tokenizer, store=None, contract_id=No
     return prompt, meta
 
 
-def main():
+def eval_parser():
     p = argparse.ArgumentParser()
     p.add_argument("--data", default="data/processed/bird_agent/val.jsonl")
     p.add_argument("--limit", type=int, default=50)
@@ -204,6 +260,8 @@ def main():
     p.add_argument("--catalog-dir", default="artifacts/catalog")
     p.add_argument("--out", required=True)
     p.add_argument("--trace-dir", default="")
+    p.add_argument("--resume-trace", action="store_true",
+                   help="resume an ordered trace only when its provenance manifest matches")
     p.add_argument("--max-rounds", type=int, default=6)
     p.add_argument("--max-tools", type=int, default=4)
     p.add_argument("--max-schema-lookups", type=int, default=2)
@@ -226,7 +284,10 @@ def main():
                    help="Historical project row-count+set rule, or official BIRD set-only; never mix silently")
     p.add_argument("--runtime-contract", choices=["", "A-e1.2-typed-v1", "A-e1.2-typed-v3"], default="",
                    help="Opt-in shared A train/eval configuration; preserves historical defaults otherwise")
-    a = p.parse_args()
+    return p
+
+
+def configure_contract(a):
     if a.runtime_contract:
         from agent.runtime_contract import contract_for
         contract = contract_for(a.runtime_contract)
@@ -240,6 +301,11 @@ def main():
         a.score_mode, a.timeout = contract["score_mode"], contract["tool_timeout"]
         a.prompt_mode, a.backend = contract["prompt_mode"], "unified"
         a.chat_template = a.stop_after_action = a.force_first_schema_lookup = a.enable_value_lookup = False
+    return a
+
+
+def main():
+    a = configure_contract(eval_parser().parse_args())
 
     from transformers import AutoTokenizer
     tokenizer_path = a.model if Path(a.model).is_dir() else a.model
@@ -272,11 +338,28 @@ def main():
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     trace = Path(a.trace_dir) if a.trace_dir else None
+    if a.resume_trace and not trace:
+        raise SystemExit("--resume-trace requires --trace-dir")
+    records = []
     if trace:
         trace.mkdir(parents=True, exist_ok=True)
-        (trace / "episodes.jsonl").unlink(missing_ok=True)
+        journal = trace / "episodes.jsonl"
+        if a.resume_trace:
+            identity = resume_identity(a)
+            manifest = trace / "resume_manifest.json"
+            if manifest.exists():
+                if json.loads(manifest.read_text(encoding="utf-8")) != identity:
+                    raise SystemExit(f"resume provenance mismatch: {manifest}")
+            else:
+                if journal.exists() and journal.stat().st_size:
+                    raise SystemExit(f"existing trace has no resume manifest: {journal}")
+                manifest.write_text(json.dumps(identity, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            records = load_resume_records(journal, rows)
+            print(f"[eval] resuming {len(records)}/{len(rows)} records", flush=True)
+        else:
+            journal.unlink(missing_ok=True)
 
-    metadata_cache, runtime_stores, records = {}, {}, []
+    metadata_cache, runtime_stores = {}, {}
     prompt_meta = {}
     started = time.monotonic()
     for index, row in enumerate(rows, 1):
@@ -296,6 +379,10 @@ def main():
         prompt, prompt_meta = build_eval_prompt(
             row, metadata, a, tokenizer, store=store,
             contract_id=a.runtime_contract or None)
+        if index <= len(records):
+            if records[index - 1].get("prompt_sha256") != prompt_meta["prompt_sha256"]:
+                raise ValueError(f"resumed prompt mismatch: {row['id']}")
+            continue
         schema_tool = build_backend(a.backend, row, tokenizer=tokenizer, catalog_dir=a.catalog_dir,
                                     token_budget=a.observation_budget,
                                     enable_value_lookup=a.enable_value_lookup,
@@ -340,6 +427,9 @@ def main():
         if trace:
             with (trace / "episodes.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+                if a.resume_trace:
+                    fh.flush()
+                    os.fsync(fh.fileno())
         if index % 10 == 0:
             done = sum(1 for r in records if r["correct"])
             print(f"[eval] {index}/{len(rows)} ex={done} elapsed={time.monotonic() - started:.0f}s", flush=True)

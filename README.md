@@ -1,104 +1,119 @@
-# BIRD 多轮 SQL Agent
+# SQLRL — Agentic RL for BIRD Multi-Turn SQL Agents
 
-基于 [BIRD](https://bird-bench.github.io/) 的检索增强多轮 SQL Agent：模型通过 `schema_lookup`、`sql_execute`、`answer` 三个工具自主检索 schema、执行只读 SQL 并提交答案。仓库包含数据构建、SFT / Agentic RL 训练、离线评测与统计分析的完整代码。
+A complete, reproducible post-training pipeline for a retrieval-augmented multi-turn SQL agent, built on [BIRD](https://bird-bench.github.io/). The agent answers questions by calling three tools (`schema_lookup`, `sql_execute`, `answer`) against a read-only SQLite sandbox.
 
-## 目录结构
+This repository ships **code only**. Datasets, checkpoints, logs and evaluation outputs stay local and are excluded by `.gitignore`.
+
+## Pipeline (Stage 0 → 5)
+
+Every stage is a runnable step with a fixed input anchor and a measured output. See [`docs/PIPELINE.md`](docs/PIPELINE.md) for the full table (goal, data, scripts, artifacts, acceptance metric).
 
 ```
-agent/         多轮 Agent 循环、SQL episode 运行时与协议
-retrieval/     catalog 解析、BM25 schema 检索、join 关系与 E1.1/E1.2 Observation
-tools/         只读 SQL worker、sql_execute、schema_lookup
-reward/        BIRD-compatible EX、typed RL reward、过程信号
-eval/          Agent / 检索评测、gold 抽取、配对统计
-data/          数据集构建与校验（metadata、SFT、RL、split 泄漏检查）
-train/         GRPO / DAPO 训练入口、Dynamic Sampling、padding
-e1_alignment/  E1 对齐数据构建、Qwen3 SFT 训练与 provenance
-configs/       agent loop、数据、模型、检索、reward、训练配置
-scripts/       数据、训练、评测运行脚本
-tests/         契约与单元测试
+Stage 0  Zero-Shot anchor        Qwen2.5-3B-Instruct, fair chat protocol
+Stage 1  Cold-Start LoRA         Spider + BIRD LoRA -> step_600_merged
+Stage 2  RFT-SFT full-parameter  3,148 on-policy trajectories -> epoch_2
+Stage 3  GRPO v1 (on-policy RL)  veRL + AgentLoop, 300 steps -> global_step_200
+Stage 4  GRPO v2 (hard-case)     Privileged Hints + LUFFY injection -> global_step_150
+Stage 5  Unified eval            Exec-Vote@8 + frozen selection + Test1534
 ```
 
-生成目录（`data/raw/`、`artifacts/`、`outputs/`、`checkpoints/`、`logs/`）不进入版本库。
+Measured BIRD execution accuracy (EX) across the pipeline:
 
-## 环境要求
+| Model | Val300 greedy | Test1534 greedy |
+|---|---|---|
+| Stage 0 Zero-Shot | 8.33% (25/300) | 3.52% (54/1534) |
+| Stage 1 Cold-Start | 55.33% | 34.81% |
+| Stage 2 RFT-SFT | 59.00% | 36.57% |
+| Stage 3 GRPO v1 step200 | 66.00% | 44.65% |
+| **Stage 4 GRPO v2 step150 (frozen)** | **70.00%** | **46.15% (708/1534)** |
 
-- Ascend 910B4 (32 GB HBM)，CANN 8.5.1，vLLM-Ascend
-- Python 3.11，PyTorch 2.9 + torch_npu 2.9
-- veRL、vLLM / vLLM-Ascend
-- 运行 `source scripts/env.sh` 配置 CANN/ATB/HCCL 与 vLLM spawn 模式
+Val300 is the checkpoint-selection set; Test1534 (BIRD official dev) is touched once, after the selection is frozen.
 
-`requirements-rebuild.txt` 记录额外的 SQL 解析依赖：
+## Repository layout
+
+```
+agent/          multi-turn agent loop, SQL episode runtime, protocol, contract
+retrieval/      catalog parsing, BM25 schema retrieval, E1.1/E1.2 observations
+tools/          read-only SQL worker, sql_execute, schema_lookup
+reward/         BIRD-compatible EX reward
+eval/           agent / retrieval evaluation, gold extraction, paired statistics
+data/           dataset construction and split-leakage validation
+train/          GRPO/DAPO trainer entry points, dynamic sampling, padding, off-policy injection
+e1_alignment/   alignment dataset build, SFT training (LoRA + full), provenance
+configs/        agent loop, data, train configurations
+scripts/        stage-prefixed run scripts (stage0_ … stage5_)
+tests/          contract and unit tests
+docs/           pipeline documentation
+```
+
+Scripts are named after the stage they serve: `stage{N}_{verb}_{object}.sh|.py`.
+Shared helpers use the `common_` prefix.
+
+## Requirements
+
+| Item | Version |
+|---|---|
+| Accelerator | Ascend 910B4, 32 GB HBM × 4 |
+| CANN | 8.5.1 |
+| Python | 3.11 |
+| PyTorch / torch_npu | 2.9 |
+| veRL | 0.8.0.dev0 |
+|  / -Ascend | 0.16.0 |
+
+Extra SQL parsing dependencies:
 
 ```bash
 pip install -r requirements-rebuild.txt
 ```
 
-外部依赖路径通过环境变量覆盖，脚本本身不写死机器绝对路径：
+External paths are never hardcoded; override them with environment variables:
 
-| 变量 | 用途 | 默认值 |
+| Variable | Purpose | Default |
 |---|---|---|
-| `SQLRL_VERL_ENV` | veRL quickstart 的环境脚本 | `$HOME/work/verl_quickstart/scripts/env.sh` |
-| `SQLRL_MODEL_ROOT` | 基础模型目录 | `$HOME/work/env_verify/models` |
-| `SQLRL_VERL_ROOT` | veRL 源码目录（仅 patch 脚本使用） | `$HOME/verl` |
-| `CARDS` | 可见 NPU 编号 | `0` |
+| `SQLRL_VERL_ENV` | veRL quickstart env script | `$HOME/work/verl_quickstart/scripts/env.sh` |
+| `SQLRL_MODEL_ROOT` | base model directory | `$HOME/work/env_verify/models` |
+| `SQLRL_VERL_ROOT` | veRL source tree | `$HOME/verl` |
+| `CARDS` | visible NPU ids | `0,1,2,3` |
 
-本地凭证放在 `.env`（已被 Git 忽略）。首次使用：
+Local credentials live in `.env`, which is git-ignored:
 
 ```bash
 cp .env.example .env
-# 按需填写 WANDB_API_KEY / GLM_API_KEY；不要提交 .env
+# fill WANDB_API_KEY / GLM_API_KEY as needed; never commit .env
 ```
 
-## 快速开始
+## Quick start
 
 ```bash
-source scripts/env.sh
+source scripts/common_env.sh
 
-# 数据与检索索引
+# Stage 1 data build
 python3 data/build_metadata.py
-python3 data/build_rl_dataset.py --out artifacts/datasets/rl_full.parquet
-python3 data/build_sft_dataset.py
-python3 data/validate_splits.py
-python3 data/validate_dataset.py --sample 100
+python3 scripts/stage1_build_sft_data.py
 
-# 测试
+# Stage 2 full-parameter SFT (4 NPUs)
+bash scripts/stage2_train_full_3ep.sh
+
+# Stage 3 on-policy GRPO
+bash scripts/stage3_train_grpo_v1.sh
+
+# Stage 5 evaluation
+bash scripts/stage5_eval_val300.sh
+bash scripts/stage5_eval_test1534.sh        # requires CONFIRM=1
+
+# tests
 python3 -m pytest tests -q
-
-# 检索 / Agent 离线评测
-python3 eval/evaluate_retrieval.py --limit 120 --out outputs/eval/retrieval.json
-python3 eval/evaluate_agent.py --limit 100 --backend unified --engine vllm \
-  --model artifacts/checkpoints/step_600_merged --out outputs/eval/agent_val100.json
-
-# 训练
-bash scripts/run_m6_08m_sft_3ep.sh   # Qwen2.5-3B 全参数 SFT
-bash scripts/run_m6_08m_rl.sh        # GRPO / DAPO Agentic RL
 ```
 
-## 仓库约定
+## Conventions
 
-- 不提交 `.env`、凭证、模型权重、数据集、checkpoint、日志和实验输出；规则见 `.gitignore`。
-- `docs/` 与 `reports/` 是本地实验记录（规划、阶段报告、trace），默认不进入仓库；稳定说明保留在 README。
-- 新增配置项先写入 `.env.example`，只使用空值或虚构示例。
-- 新增脚本从自身位置解析仓库根目录，外部路径通过上表环境变量覆盖。
+- Never commit `.env`, credentials, model weights, datasets, checkpoints, logs or experiment output.
+- `docs/` holds stable documentation; experiment records stay on the machine.
+- New configuration keys go to `.env.example` with empty or fictional values.
+- Scripts resolve the repository root from their own location; machine paths come from the variables above.
 
-## 实验结果
+## Results caveats
 
-BIRD 上的主要结果（EX，执行准确率）：
-
-| 模型 | dev200 | test1534 |
-|---|---|---|
-| Qwen2.5-3B base + E1.1 检索 | 49.5% (99/200) | 30.70% (471/1534) |
-| + E1.1 SFT（lr 5e-6，step 788） | **58.0%** (116/200) | **32.66%** (501/1534) |
-
-- dev200：+8.5pp（McNemar p=0.0076）。
-- test1534：+1.96pp（McNemar p=0.0675，DB bootstrap 95% CI [−2.84, +6.62]），属于弱正信号，不宣称稳健提升。
-- 检索增强消融：Table Recall 0.894 → 0.996，Join Recall 0.623 → 0.817，prompt token −37%。
-- Agentic RL（R1 GRPO 20 步、R3 DAPO Dynamic Sampling）在 dev200 上为中性（58.5% vs 58.0%，p=1.0），尚未观察到任务收益。
-
-## 训练与评测约束
-
-- **单卡 32 GB**：3B 使用全参数 SFT / FSDP2；更大模型需 LoRA 或多卡。
-- **必须清空 `PYTORCH_NPU_ALLOC_CONF`**，否则与 vLLM-Ascend 的 NPU 内存池冲突。
-- 训练 rollout 必须使用 `bird_sql_agent`（注册于 `configs/agent/agent_loops.yaml`）。
-- SFT 与评测保持一致：`+bird_agent.use_chat_template=false`（裸文本 prompt）。
-- dev200 仅用于 checkpoint 选择；test1534 为独立最终测试集。
+- Stage 2 → Stage 4 gains on Val300 are 5 dB-spread; the Test1534 delta over GRPO v1 is +1.50pp (McNemar p=0.077), a weak positive signal, not a robust claim.
+- Agentic RL alone (Stage 3/4) is neutral-to-slightly-positive on top of a well-tuned SFT; most of the pipeline gain comes from Stage 1 → 2.
+- All runs are single-node, 4× Ascend 910B4, full-parameter (no LoRA) beyond Stage 1.

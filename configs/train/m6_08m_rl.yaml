@@ -3,8 +3,8 @@
 # SUPERSEDED for the 2026-11-13 RL run:
 # - R1 configuration: configs/train/grpo_fullft.yaml
 # - process reward Stage 0: no_go (reports/m6/e1_student_only/process_reward_audit.md)
-# - DAPO dynamic sampling is implemented locally in train/dapo_ray_trainer.py
-#   and train/dynamic_sampling.py; use TRAINER=dapo_ds in the launcher.
+# - DAPO dynamic sampling is implemented locally in train/trainer_grpo.py
+#   and train/sampling_dynamic.py; use TRAINER=dapo_ds in the launcher.
 # Keep this file as the historical pre-run audit snapshot.
 #
 # Status: PREPARED, NOT EXECUTED.  RL remains paused until:
@@ -12,7 +12,7 @@
 #   2. the full-parameter veRL smoke test passes (memory + weight sync);
 #   3. the user explicitly authorises the run.
 #
-# The executable source of truth is scripts/run_m6_08m_rl.sh.  This file is a
+# The executable source of truth is scripts/stage3_train_grpo_v1.sh.  This file is a
 # readable snapshot, not a directly consumed veRL config.  Changing it without
 # changing the script does not change a run.
 #
@@ -24,10 +24,10 @@
 
 run:
   experiment: m6_08m_rl
-  launcher: scripts/run_m6_08m_rl.sh
+  launcher: scripts/stage3_train_grpo_v1.sh
   dry_run_default: true
   out_pattern: outputs/m6_08m/rl_${ALGO}_${timestamp}
-  readiness: scripts/check_rl_readiness.py
+  readiness: scripts/stage3_check_readiness.py
 
 model:
   path: outputs/m6_08m/student_sft_full_lowlr_5e6/epoch_2/hf_model
