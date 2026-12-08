@@ -1,10 +1,9 @@
 # SQLRL — 面向 BIRD 多轮 SQL Agent 的 Agentic RL
 
-基于 [BIRD](https://bird-bench.github.io/) 构建的检索增强多轮 SQL Agent 全流程后训练管线，可完整复现。模型通过调用三个工具（`schema_lookup`、`sql_execute`、`answer`）在只读 SQLite 沙箱上自主检索 schema、执行 SQL 并提交答案。
+基于 [BIRD](https://bird-bench.github.io/) 构建的检索增强多轮 SQL Agent 全流程后训练管线。模型通过调用三个工具（`schema_lookup`、`sql_execute`、`answer`）在只读 SQLite 沙箱上自主检索 schema、执行 SQL 并提交答案。
 
-本仓库**只提交代码**。数据集、checkpoint、日志与评测产物均留在本地，由 `.gitignore` 排除。
 
-## 流水线（Stage 0 → 5）
+## 整体流程介绍
 
 每一阶段都是可运行的独立步骤，拥有固定的输入锚点与实测输出。完整表格（目标 / 数据 / 脚本 / 产物 / 验收指标）见 [`docs/PIPELINE.md`](docs/PIPELINE.md)。
 
@@ -104,15 +103,3 @@ bash scripts/stage5_eval_test1534.sh        # 需 CONFIRM=1
 python3 -m pytest tests -q
 ```
 
-## 仓库约定
-
-- 不提交 `.env`、凭证、模型权重、数据集、checkpoint、日志与实验产物。
-- `docs/` 存放稳定文档；实验记录留在本机。
-- 新增配置项写入 `.env.example`，只使用空值或虚构示例。
-- 脚本从自身位置解析仓库根目录；机器相关路径一律通过上表环境变量传入。
-
-## 结果说明与边界
-
-- Stage 2 → Stage 4 在 Val300 上覆盖 5 个检查点档位；Test1534 相对 GRPO v1 的增量为 +1.50pp（McNemar p=0.077），属弱正信号，不宣称稳健提升。
-- 单纯的 Agentic RL（Stage 3/4）在已充分调优的 SFT 之上为中性偏略正；管线主要增益来自 Stage 1 → 2。
-- 全部实验为单机 4× Ascend 910B4；Stage 1 之后均为全参微调（不使用 LoRA）。
